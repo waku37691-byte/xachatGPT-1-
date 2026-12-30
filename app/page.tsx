@@ -1,4 +1,3 @@
-
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -11,10 +10,20 @@ type Profile = {
   avatar_url: string | null;
 };
 
+type Channel = {
+  id: number;
+  name: string;
+  description: string;
+  owner_id: string | null;
+  last_activity_at: string;
+  room_category: "official" | "free";
+  room_type: "open" | "password" | "monarchy";
+};
+
 type Message = {
   id: number;
   channel_id: number;
-  user_id: string;
+  user_id: string | null;
   content: string;
   created_at: string;
   profiles?: Profile | null;
@@ -38,26 +47,32 @@ const members = [
   { name: "REN_ZEAL", role: "MEMBER", tags: ["PVP"] },
 ];
 
-const channelNames: Record<number, string> = {
-  1: "雑談",
-  2: "建築",
-  3: "PVP",
-};
-
 export default function Home() {
   const supabase = useMemo(() => createClient(), []);
+
   const [sessionUser, setSessionUser] = useState<any>(null);
   const [profile, setProfile] = useState<Profile | null>(null);
+
   const [authMode, setAuthMode] = useState<"login" | "signup">("login");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [username, setUsername] = useState("");
   const [inviteCode, setInviteCode] = useState("");
   const [authMessage, setAuthMessage] = useState("");
+
+  const [channels, setChannels] = useState<Channel[]>([]);
+  const [channelId, setChannelId] = useState(1);
+  const [roomLoading, setRoomLoading] = useState(false);
+  const [roomError, setRoomError] = useState("");
+
+  const [showCreateRoom, setShowCreateRoom] = useState(false);
+  const [newRoomName, setNewRoomName] = useState("");
+  const [newRoomDescription, setNewRoomDescription] = useState("");
+
   const [messages, setMessages] = useState<Message[]>([]);
   const [draft, setDraft] = useState("");
   const [busy, setBusy] = useState(false);
-  const [channelId, setChannelId] = useState(1);
+
   const [attachment, setAttachment] = useState<File | null>(null);
   const [showAuth, setShowAuth] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
@@ -65,6 +80,31 @@ export default function Home() {
   const fileRef = useRef<HTMLInputElement>(null);
   const chatEnd = useRef<HTMLDivElement>(null);
 
+  const configured = !!supabase;
+
+  const currentChannel = channels.find(
+    (channel) => channel.id === channelId
+  );
+
+  // ルーム一覧を取得
+  async function fetchChannels(): Promise<Channel[]> {
+    if (!supabase) return [];
+
+    const { data, error } = await supabase
+      .from("channels")
+      .select(
+        "id,name,description,owner_id,last_activity_at,room_category,room_type"
+      )
+      .in("room_category", ["official", "free"])
+      .eq("room_type", "open")
+      .order("last_activity_at", { ascending: false });
+
+    if (error) throw error;
+
+    return (data ?? []) as Channel[];
+  }
+
+  // ログイン状態の確認
   useEffect(() => {
     if (!supabase) return;
 
@@ -73,12 +113,15 @@ export default function Home() {
     });
 
     const { data: listener } = supabase.auth.onAuthStateChange(
-      (_event, session) => setSessionUser(session?.user ?? null)
+      (_event, session) => {
+        setSessionUser(session?.user ?? null);
+      }
     );
 
     return () => listener.subscription.unsubscribe();
   }, [supabase]);
 
+  // プロフィール取得
   useEffect(() => {
     if (!supabase || !sessionUser) {
       setProfile(null);
@@ -90,9 +133,61 @@ export default function Home() {
       .select("*")
       .eq("id", sessionUser.id)
       .maybeSingle()
-      .then(({ data }) => setProfile(data as Profile | null));
+      .then(({ data }) => {
+        setProfile(data as Profile | null);
+      });
   }, [supabase, sessionUser]);
 
+  // ルーム一覧取得
+  useEffect(() => {
+    if (!supabase || !sessionUser) {
+      setChannels([]);
+      setRoomError("");
+      return;
+    }
+
+    let alive = true;
+
+    async function loadChannels() {
+      setRoomLoading(true);
+      setRoomError("");
+
+      try {
+        const list = await fetchChannels();
+
+        if (!alive) return;
+
+        setChannels(list);
+
+        if (
+          list.length > 0 &&
+          !list.some((channel) => channel.id === channelId)
+        ) {
+          setChannelId(list[0].id);
+        }
+
+        if (list.length === 0) {
+          setRoomError("利用できるルームがありません。");
+        }
+      } catch (error: any) {
+        if (alive) {
+          setRoomError(
+            error.message ?? "ルーム一覧を取得できませんでした。"
+          );
+        }
+      } finally {
+        if (alive) setRoomLoading(false);
+      }
+    }
+
+    loadChannels();
+
+    return () => {
+      alive = false;
+    };
+  }, [supabase, sessionUser]);
+
+  // チャット取得・リアルタイム更新
   useEffect(() => {
     if (!supabase || !sessionUser) {
       setMessages([]);
@@ -102,7 +197,7 @@ export default function Home() {
     let alive = true;
 
     const load = async () => {
-      const { data } = await supabase
+      const { data, error } = await supabase
         .from("messages")
         .select(
           "id,channel_id,user_id,content,created_at,attachment_url,attachment_name,profiles(id,username,role,avatar_url)"
@@ -111,14 +206,14 @@ export default function Home() {
         .order("created_at", { ascending: true })
         .limit(100);
 
-      if (alive && data) {
+      if (alive && !error && data) {
         setMessages(data as unknown as Message[]);
       }
     };
 
     load();
 
-    const channel = supabase
+    const realtimeChannel = supabase
       .channel(`xa-messages-${channelId}`)
       .on(
         "postgres_changes",
@@ -128,28 +223,28 @@ export default function Home() {
           table: "messages",
           filter: `channel_id=eq.${channelId}`,
         },
-        async () => load()
+        () => load()
       )
       .subscribe();
 
     return () => {
       alive = false;
-      supabase.removeChannel(channel);
+      supabase.removeChannel(realtimeChannel);
     };
   }, [supabase, sessionUser, channelId]);
 
+  // 最新メッセージへスクロール
   useEffect(() => {
     chatEnd.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages]);
 
+  // ログイン・新規登録
   async function handleAuth(e: React.FormEvent) {
     e.preventDefault();
     setAuthMessage("");
 
     if (!supabase) {
-      setAuthMessage(
-        "Supabaseの設定がまだ完了していません。設定を確認してください。"
-      );
+      setAuthMessage("Supabaseの設定がまだ完了していません。");
       return;
     }
 
@@ -161,10 +256,10 @@ export default function Home() {
           throw new Error("招待コードを入力してください。");
         }
 
-        const { data: invite, error: inviteError } = await supabase.rpc(
-          "redeem_invite",
-          { invite_code: inviteCode.trim() }
-        );
+        const { data: invite, error: inviteError } =
+          await supabase.rpc("redeem_invite", {
+            invite_code: inviteCode.trim(),
+          });
 
         if (inviteError || !invite) {
           throw new Error("招待コードが正しくないか、使用済みです。");
@@ -200,6 +295,63 @@ export default function Home() {
     }
   }
 
+  // ルーム作成
+  async function createRoom(e: React.FormEvent) {
+    e.preventDefault();
+
+    if (!supabase || !sessionUser) return;
+
+    const name = newRoomName.trim();
+    const description = newRoomDescription.trim();
+
+    if (!name) {
+      setRoomError("ルーム名を入力してください。");
+      return;
+    }
+
+    setBusy(true);
+    setRoomError("");
+
+    try {
+      const { data, error } = await supabase.rpc("create_free_channel", {
+        p_name: name,
+        p_description: description,
+      });
+
+      if (error) throw error;
+
+      const updatedChannels = await fetchChannels();
+
+      setChannels(updatedChannels);
+
+      const returnedId = Number(data);
+
+      const createdRoom =
+        updatedChannels.find((room) => room.id === returnedId) ??
+        updatedChannels.find(
+          (room) =>
+            room.owner_id === sessionUser.id && room.name === name
+        );
+
+      if (createdRoom) {
+        setChannelId(createdRoom.id);
+      } else {
+        throw new Error(
+          "ルームは作成された可能性がありますが、一覧から確認できませんでした。"
+        );
+      }
+
+      setNewRoomName("");
+      setNewRoomDescription("");
+      setShowCreateRoom(false);
+    } catch (err: any) {
+      setRoomError(err.message ?? "ルームを作成できませんでした。");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  // メッセージ送信
   async function sendMessage(e: React.FormEvent) {
     e.preventDefault();
 
@@ -258,12 +410,14 @@ export default function Home() {
     }
   }
 
+  // ログアウト
   async function signOut() {
-    if (supabase) await supabase.auth.signOut();
+    if (supabase) {
+      await supabase.auth.signOut();
+    }
+
     setProfile(null);
   }
-
-  const configured = !!supabase;
 
   return (
     <>
@@ -284,17 +438,28 @@ export default function Home() {
         </button>
 
         <nav className={menuOpen ? "open" : ""}>
-          <a href="#about" onClick={() => setMenuOpen(false)}>XAについて</a>
-          <a href="#members" onClick={() => setMenuOpen(false)}>メンバー</a>
-          <a href="#play" onClick={() => setMenuOpen(false)}>XAプレイ</a>
-          <a href="#community" onClick={() => setMenuOpen(false)}>コミュニティ</a>
+          <a href="#about" onClick={() => setMenuOpen(false)}>
+            XAについて
+          </a>
+          <a href="#members" onClick={() => setMenuOpen(false)}>
+            メンバー
+          </a>
+          <a href="#play" onClick={() => setMenuOpen(false)}>
+            XAプレイ
+          </a>
+          <a href="#community" onClick={() => setMenuOpen(false)}>
+            コミュニティ
+          </a>
 
           {sessionUser ? (
             <button className="nav-button" onClick={signOut}>
               ログアウト
             </button>
           ) : (
-            <button className="nav-button" onClick={() => setShowAuth(true)}>
+            <button
+              className="nav-button"
+              onClick={() => setShowAuth(true)}
+            >
               ログイン
             </button>
           )}
@@ -305,8 +470,10 @@ export default function Home() {
         <section className="hero" id="home">
           <div className="hero-copy">
             <p className="eyebrow">✦ MINEFUN.IO コミュニティ</p>
+
             <h1>
-              XAへ<br />
+              XAへ
+              <br />
               <em>ようこそ</em>
             </h1>
 
@@ -317,8 +484,12 @@ export default function Home() {
             </p>
 
             <div className="actions">
-              <a className="button red" href="#about">XAについて ↗</a>
-              <a className="button ghost" href="#members">メンバーを見る</a>
+              <a className="button red" href="#about">
+                XAについて ↗
+              </a>
+              <a className="button ghost" href="#members">
+                メンバーを見る
+              </a>
             </div>
 
             <p className="note">
@@ -525,26 +696,139 @@ export default function Home() {
               <aside className="chat-side">
                 <div className="chat-side-title">XA サーバー</div>
 
-                <button
-                  className={channelId === 1 ? "selected" : ""}
-                  onClick={() => setChannelId(1)}
-                >
-                  # 雑談
-                </button>
+                <div style={{ margin: "12px 0" }}>
+                  <div
+                    style={{
+                      fontSize: "12px",
+                      color: "#999",
+                      marginBottom: "8px",
+                    }}
+                  >
+                    ルーム一覧
+                  </div>
+
+                  {roomLoading && (
+                    <p style={{ fontSize: "12px", color: "#aaa" }}>
+                      読み込み中...
+                    </p>
+                  )}
+
+                  {channels.map((room) => (
+                    <button
+                      key={room.id}
+                      className={channelId === room.id ? "selected" : ""}
+                      onClick={() => setChannelId(room.id)}
+                    >
+                      # {room.name}
+                    </button>
+                  ))}
+
+                  {!roomLoading && channels.length === 0 && (
+                    <p style={{ fontSize: "12px", color: "#aaa" }}>
+                      ルームがありません。
+                    </p>
+                  )}
+                </div>
 
                 <button
-                  className={channelId === 2 ? "selected" : ""}
-                  onClick={() => setChannelId(2)}
+                  className="nav-button"
+                  style={{
+                    width: "100%",
+                    marginBottom: "12px",
+                    textAlign: "left",
+                  }}
+                  onClick={() => {
+                    setShowCreateRoom(!showCreateRoom);
+                    setRoomError("");
+                  }}
                 >
-                  # 建築
+                  ＋ ルームを作成
                 </button>
 
-                <button
-                  className={channelId === 3 ? "selected" : ""}
-                  onClick={() => setChannelId(3)}
-                >
-                  # PVP
-                </button>
+                {showCreateRoom && (
+                  <form
+                    onSubmit={createRoom}
+                    style={{
+                      background: "#171717",
+                      border: "1px solid #383838",
+                      borderRadius: "8px",
+                      padding: "12px",
+                      marginBottom: "14px",
+                    }}
+                  >
+                    <b style={{ fontSize: "13px" }}>新しいルーム</b>
+
+                    <input
+                      value={newRoomName}
+                      onChange={(e) => setNewRoomName(e.target.value)}
+                      placeholder="ルーム名"
+                      maxLength={30}
+                      required
+                      style={{
+                        display: "block",
+                        width: "100%",
+                        boxSizing: "border-box",
+                        marginTop: "10px",
+                        padding: "9px",
+                        background: "#242424",
+                        color: "white",
+                        border: "1px solid #555",
+                        borderRadius: "5px",
+                      }}
+                    />
+
+                    <textarea
+                      value={newRoomDescription}
+                      onChange={(e) =>
+                        setNewRoomDescription(e.target.value)
+                      }
+                      placeholder="ルームの説明（任意）"
+                      maxLength={200}
+                      rows={3}
+                      style={{
+                        display: "block",
+                        width: "100%",
+                        boxSizing: "border-box",
+                        marginTop: "8px",
+                        padding: "9px",
+                        background: "#242424",
+                        color: "white",
+                        border: "1px solid #555",
+                        borderRadius: "5px",
+                        resize: "vertical",
+                      }}
+                    />
+
+                    <button
+                      className="button red full"
+                      disabled={busy}
+                      style={{ marginTop: "10px" }}
+                    >
+                      {busy ? "作成中..." : "作成する"}
+                    </button>
+
+                    <button
+                      type="button"
+                      className="nav-button"
+                      style={{ width: "100%", marginTop: "6px" }}
+                      onClick={() => setShowCreateRoom(false)}
+                    >
+                      キャンセル
+                    </button>
+                  </form>
+                )}
+
+                {roomError && (
+                  <p
+                    style={{
+                      color: "#ff7777",
+                      fontSize: "12px",
+                      overflowWrap: "anywhere",
+                    }}
+                  >
+                    {roomError}
+                  </p>
+                )}
 
                 <div className="user-chip">
                   <span className="online-dot" />
@@ -557,8 +841,10 @@ export default function Home() {
 
               <div className="chat-main">
                 <div className="chat-title">
-                  # {channelNames[channelId]}
-                  <small>XAメンバーチャット</small>
+                  # {currentChannel?.name ?? "ルーム"}
+                  <small>
+                    {currentChannel?.description || "XAメンバーチャット"}
+                  </small>
                 </div>
 
                 <div className="messages">
@@ -614,7 +900,7 @@ export default function Home() {
                     value={draft}
                     onChange={(e) => setDraft(e.target.value)}
                     placeholder="メッセージを入力..."
-                    maxLength={4000}
+                    maxLength={2000}
                   />
 
                   <input
@@ -641,7 +927,9 @@ export default function Home() {
                   </button>
 
                   {attachment && (
-                    <small className="file-picked">{attachment.name}</small>
+                    <small className="file-picked">
+                      {attachment.name}
+                    </small>
                   )}
                 </form>
               </div>
@@ -770,4 +1058,3 @@ export default function Home() {
     </>
   );
 }
-// Netlify rebuild trigger
